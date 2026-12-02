@@ -440,12 +440,49 @@ public class RecorderTableNativeTest {
         return free;
     }
 
+    /** A table as the sampler allocates one for a thread. */
+    private static Pointer newStackSampleTable() {
+        Pointer table = StackSampleTables.allocateTable();
+        Assert.assertTrue("could not allocate stack-sample table test memory", table.isNonNull());
+        return table;
+    }
+
+    /** Frees a table and the blocks of its buckets and arena; the sampler never frees a table. */
+    private static void freeStackSampleTable(Pointer table) {
+        Pointer buckets = table.readWord(StackSampleTables.BUCKETS_OFFSET);
+        Pointer arena = table.readWord(StackSampleTables.ARENA_OFFSET);
+        UntrackedNullableNativeMemory.free(buckets);
+        UntrackedNullableNativeMemory.free(arena);
+        UntrackedNullableNativeMemory.free(table);
+    }
+
+    private static long stackSampleBuckets(Pointer table) {
+        return table.readLong(StackSampleTables.BUCKET_MASK_OFFSET) + 1;
+    }
+
+    /** The sample counts of the buckets of a stack-sample table: the largest and the sum. */
+    private static long[] stackSampleCounts(Pointer table) {
+        Pointer buckets = table.readWord(StackSampleTables.BUCKETS_OFFSET);
+        long largest = 0;
+        long sum = 0;
+        for (int index = 0; index < stackSampleBuckets(table); index++) {
+            long count = buckets.readLong(index * StackSampleTables.BUCKET_BYTES + StackSampleTables.BUCKET_COUNT);
+            largest = Math.max(largest, count);
+            sum += count;
+        }
+        return new long[]{largest, sum};
+    }
+
+    /**
+     * The arena of a table doubles up to {@link StackSampleTables#MAX_ARENA_LONGS} addresses; a new
+     * stack that does not fit then is dropped, while a stack that the table holds is still
+     * counted, from an arena that has moved. A truncated stack counts as one.
+     */
     @Test
     public void stackSampleTableAccountsForArenaDropTruncationAndDuplicate() {
-        Pointer table = UntrackedNullableNativeMemory.calloc(Word.unsigned(StackSampleTables.ALLOCATION_BYTES));
-        Assert.assertTrue("could not allocate stack-sample table test memory", table.isNonNull());
+        Pointer table = newStackSampleTable();
         try {
-            int uniqueStacks = StackSampleTables.ARENA_LONGS / StackSampleTables.MAX_FRAMES + 1;
+            int uniqueStacks = StackSampleTables.MAX_ARENA_LONGS / StackSampleTables.MAX_FRAMES + 1;
             for (int sample = 0; sample < uniqueStacks; sample++) {
                 writeScratchStack(table, 1L + (long) sample * StackSampleTables.MAX_FRAMES, sample == 0);
                 StackSampleCallback.record(table);
@@ -453,18 +490,14 @@ public class RecorderTableNativeTest {
             /* Reinsert the first stack after the arena is full; an existing key must still update. */
             writeScratchStack(table, 1L, false);
             StackSampleCallback.record(table);
-            long largestBucketCount = 0;
-            for (int index = 0; index < StackSampleTables.BUCKETS; index++) {
-                largestBucketCount = Math.max(largestBucketCount,
-                                table.readLong(StackSampleTables.HEADER_BYTES + index * StackSampleTables.BUCKET_BYTES + StackSampleTables.BUCKET_COUNT));
-            }
-            /* One full-depth stack more than the arena holds is dropped; the first stack was truncated. */
+            /* One full-depth stack more than the largest arena holds is dropped; the first stack was truncated. */
+            Assert.assertEquals(StackSampleTables.MAX_ARENA_LONGS, table.readLong(StackSampleTables.ARENA_CAPACITY_OFFSET));
             Assert.assertEquals(uniqueStacks + 1, table.readLong(StackSampleTables.SAMPLES_OFFSET));
             Assert.assertEquals(1, table.readLong(StackSampleTables.DROPPED_OFFSET));
             Assert.assertEquals(1, table.readLong(StackSampleTables.TRUNCATED_OFFSET));
-            Assert.assertEquals(2, largestBucketCount);
+            Assert.assertEquals(2, stackSampleCounts(table)[0]);
         } finally {
-            UntrackedNullableNativeMemory.free(table);
+            freeStackSampleTable(table);
         }
     }
 
@@ -817,21 +850,25 @@ public class RecorderTableNativeTest {
         @Alias //
         static int MAX_FRAMES;
         @Alias //
-        static int HEADER_BYTES;
-        @Alias //
         static int SAMPLES_OFFSET;
         @Alias //
         static int DROPPED_OFFSET;
         @Alias //
         static int TRUNCATED_OFFSET;
         @Alias //
-        static int BUCKETS;
+        static int BUCKETS_OFFSET;
+        @Alias //
+        static int BUCKET_MASK_OFFSET;
+        @Alias //
+        static int ARENA_OFFSET;
+        @Alias //
+        static int ARENA_CAPACITY_OFFSET;
         @Alias //
         static int BUCKET_BYTES;
         @Alias //
         static int BUCKET_COUNT;
         @Alias //
-        static int ARENA_LONGS;
+        static int MAX_ARENA_LONGS;
         @Alias //
         static int SCRATCH_OFFSET;
         @Alias //
@@ -839,12 +876,13 @@ public class RecorderTableNativeTest {
         @Alias //
         static int SCRATCH_LENGTH;
         @Alias //
-        static int ALLOCATION_BYTES;
-        @Alias //
         static int NEXT_FREE_OFFSET;
         @Alias @RecomputeFieldValue(kind = RecomputeFieldValue.Kind.None, isFinal = true) //
         static CGlobalData<Pointer> FREE_TABLES;
         // Checkstyle: resume
+
+        @Alias
+        static native Pointer allocateTable();
     }
 
     @TargetClass(className = "com.oracle.svm.core.pgo.StackSampleRecorder", innerClass = "SampleCallback")

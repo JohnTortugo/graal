@@ -74,13 +74,16 @@ import jdk.vm.ci.meta.MetaUtil;
  * addresses. Recurring callbacks must not allocate on the Java heap, so each thread aggregates its
  * raw address chains in a private native hash table (open addressing, an address arena, sample
  * counts); tables are linked into a global list when created and read at dump time, when addresses
- * are decoded into method/BCI frames including inlined frames. A table is never freed: when its
- * thread exits, it waits in a free list for the next thread that attaches, which records into it
- * after the samples it already holds. A table that is more than half full when its thread exits
- * stays out of the free list, still in the list of all tables, so that a new thread never starts
- * with a table that drops its samples; that thread gets a fresh table. So the tables take as much
- * memory as the most threads that ran at one time needed, plus one table for each thread that
- * filled its table.
+ * are decoded into method/BCI frames including inlined frames. A table starts small and grows: its
+ * buckets double when it is half full, up to {@link #MAX_BUCKETS}, and its arena doubles when a new
+ * stack does not fit, up to {@link #MAX_ARENA_LONGS}; a new stack that would take a table past a
+ * cap, or that finds no native memory for the table to grow, is dropped and counted. A table is
+ * never freed: when its thread exits, it waits in a free list for the next thread that attaches,
+ * which records into it after the samples it already holds. A table that dropped a stack, or that
+ * holds more than half of what it can hold at its caps, when its thread exits stays out of the free
+ * list, still in the list of all tables, so that a new thread never starts with a table that drops
+ * its samples; that thread gets a fresh table. So the tables take as much memory as the most
+ * threads that ran at one time needed, plus one table for each thread that filled its table.
  * <p>
  * Because the samples come from the very image that will be profiled, every frame resolves against
  * the same methods, unlike stacks recorded by another build.
@@ -94,38 +97,57 @@ public final class StackSampleRecorder implements ThreadListener {
 
     /**
      * Return addresses recorded per sample; deeper frames are truncated (outermost dropped). A
-     * truncated sample ends with {@link #TRUNCATION_MARKER}, one entry more than this.
+     * truncated sample ends with {@link #TRUNCATION_MARKER}, one entry more than this. In the
+     * training runs of the Renaissance and DaCapo benchmarks, only a few stacks of dotty were
+     * deeper.
      */
-    private static final int MAX_FRAMES = 64;
+    private static final int MAX_FRAMES = 512;
     /** Last entry of a truncated address chain: the frames after it are not recorded; never a code address. */
     private static final long TRUNCATION_MARKER = 0;
 
     /*
-     * Per-thread table layout (native memory, zero-initialized):
+     * Per-thread table: one zero-initialized block with the header and the scratch of the walk, and
+     * two blocks that grow (native memory):
      *   header: nextTable(8) samples(8) dropped(8) truncated(8) arenaUsed(8) nextFreeTable(8) distinctStacks(8)
-     *   buckets[BUCKETS]: hash(4) length(4) count(8) arenaOffset(8)   = 24 bytes each
-     *   arena[ARENA_LONGS]: recorded addresses
+     *           buckets(8) bucketMask(8) arena(8) arenaCapacity(8)
+     *   scratch: addresses [0, MAX_FRAMES], truncated flag, length
+     *   buckets[bucketMask + 1]: hash(4) length(4) count(8) arenaOffset(8)   = 24 bytes each
+     *   arena[arenaCapacity]: recorded addresses
      */
-    private static final int HEADER_BYTES = 56;
     private static final int NEXT_OFFSET = 0;
     private static final int SAMPLES_OFFSET = 8;
     private static final int DROPPED_OFFSET = 16;
     private static final int TRUNCATED_OFFSET = 24;
+    /** Longs of the arena in use. */
     private static final int ARENA_USED_OFFSET = 32;
     /** Link of the free list ({@link #FREE_TABLES}); the list of all tables uses {@link #NEXT_OFFSET}. */
     private static final int NEXT_FREE_OFFSET = 40;
     /** Number of buckets in use. */
     private static final int DISTINCT_OFFSET = 48;
-    private static final int BUCKETS = 8192;
+    /** The bucket array; replaced when it grows. */
+    private static final int BUCKETS_OFFSET = 56;
+    /** Number of buckets minus one; the number is a power of two. */
+    private static final int BUCKET_MASK_OFFSET = 64;
+    /** The arena; replaced when it grows. */
+    private static final int ARENA_OFFSET = 72;
+    /** Longs the arena holds. */
+    private static final int ARENA_CAPACITY_OFFSET = 80;
+    private static final int HEADER_BYTES = 88;
+    /** Buckets of a fresh table (192 KB). */
+    private static final int INITIAL_BUCKETS = 8_192;
+    /** Most buckets of a table (1.5 MB): it then holds up to half as many stacks. */
+    private static final int MAX_BUCKETS = 65_536;
     private static final int BUCKET_BYTES = 24;
     private static final int BUCKET_HASH = 0;
     private static final int BUCKET_LENGTH = 4;
     private static final int BUCKET_COUNT = 8;
     private static final int BUCKET_ARENA = 16;
-    private static final int ARENA_LONGS = 65536;
-    private static final int TABLE_BYTES = HEADER_BYTES + BUCKETS * BUCKET_BYTES + ARENA_LONGS * Long.BYTES;
-    /* Scratch for the current walk, right after the arena: addresses [0, MAX_FRAMES], truncated flag, length. */
-    private static final int SCRATCH_OFFSET = TABLE_BYTES;
+    /** Addresses the arena of a fresh table holds (512 KB). */
+    private static final int INITIAL_ARENA_LONGS = 65_536;
+    /** Most addresses the arena of a table holds (8 MB), at least 2048 stacks of {@link #MAX_FRAMES} frames. */
+    private static final int MAX_ARENA_LONGS = 1 << 20;
+    /* Scratch for the current walk, right after the header: addresses [0, MAX_FRAMES], truncated flag, length. */
+    private static final int SCRATCH_OFFSET = HEADER_BYTES;
     private static final int SCRATCH_TRUNCATED = SCRATCH_OFFSET + (MAX_FRAMES + 1) * Long.BYTES;
     private static final int SCRATCH_LENGTH = SCRATCH_TRUNCATED + Long.BYTES;
     private static final int ALLOCATION_BYTES = SCRATCH_LENGTH + Long.BYTES;
@@ -200,7 +222,7 @@ public final class StackSampleRecorder implements ThreadListener {
         }
         Pointer table = takeFreeTable();
         if (table.isNull()) {
-            table = UntrackedNullableNativeMemory.calloc(Word.unsigned(ALLOCATION_BYTES));
+            table = allocateTable();
             if (table.isNull()) {
                 UNSAFE.getAndAddLong(null, THREADS_WITHOUT_TABLE.get().rawValue(), 1);
                 return;
@@ -283,9 +305,32 @@ public final class StackSampleRecorder implements ThreadListener {
         return table;
     }
 
+    /**
+     * A fresh table: the header and scratch block, {@link #INITIAL_BUCKETS} buckets and an arena of
+     * {@link #INITIAL_ARENA_LONGS} addresses; null if native memory ran out.
+     */
+    @Uninterruptible(reason = "Called from uninterruptible code.", mayBeInlined = true)
+    private static Pointer allocateTable() {
+        Pointer table = UntrackedNullableNativeMemory.calloc(Word.unsigned(ALLOCATION_BYTES));
+        Pointer buckets = UntrackedNullableNativeMemory.calloc(Word.unsigned((long) INITIAL_BUCKETS * BUCKET_BYTES));
+        Pointer arena = UntrackedNullableNativeMemory.malloc(Word.unsigned((long) INITIAL_ARENA_LONGS * Long.BYTES));
+        if (table.isNull() || buckets.isNull() || arena.isNull()) {
+            UntrackedNullableNativeMemory.free(table);
+            UntrackedNullableNativeMemory.free(buckets);
+            UntrackedNullableNativeMemory.free(arena);
+            return Word.nullPointer();
+        }
+        table.writeWord(BUCKETS_OFFSET, buckets);
+        table.writeLong(BUCKET_MASK_OFFSET, INITIAL_BUCKETS - 1);
+        table.writeWord(ARENA_OFFSET, arena);
+        table.writeLong(ARENA_CAPACITY_OFFSET, INITIAL_ARENA_LONGS);
+        return table;
+    }
+
     @Uninterruptible(reason = "Holds the free-list lock, which other threads take in uninterruptible code.")
     private static void returnFreeTable(Pointer table) {
-        if (table.readLong(DROPPED_OFFSET) > 0 || table.readLong(ARENA_USED_OFFSET) > ARENA_LONGS / 2 || table.readLong(DISTINCT_OFFSET) > BUCKETS / 2) {
+        /* Half of what a table holds at its caps: half the arena, and half the stacks of the buckets, which are at most half full. */
+        if (table.readLong(DROPPED_OFFSET) > 0 || table.readLong(ARENA_USED_OFFSET) > MAX_ARENA_LONGS / 2 || table.readLong(DISTINCT_OFFSET) > MAX_BUCKETS / 4) {
             /* Too full for another thread; it stays in the list of all tables, which the dump reads. */
             return;
         }
@@ -333,9 +378,13 @@ public final class StackSampleRecorder implements ThreadListener {
         }
 
         /**
-         * Open-addressed insert of the scratch stack into the thread's table. Allocation-free, and
-         * uninterruptible so that a sample that starts before {@link #stopSampling} sets
-         * {@link #stopped} is complete when its safepoint is reached.
+         * Open-addressed insert of the scratch stack into the thread's table. A new stack first
+         * makes the table grow where it has no room: the buckets double when the stack would fill
+         * them past half, and the arena doubles when the stack does not fit. A new stack that a
+         * table at a cap, or one that found no native memory to grow, has no room for is dropped.
+         * Allocates no Java objects, and is uninterruptible so that a sample that starts before
+         * {@link #stopSampling} sets {@link #stopped} is complete, growth included, when its
+         * safepoint is reached.
          */
         @Uninterruptible(reason = "Must not reach a safepoint between the check of stopped and the last write to the table.")
         private static void record(Pointer table) {
@@ -352,45 +401,132 @@ public final class StackSampleRecorder implements ThreadListener {
                 long address = table.readLong(SCRATCH_OFFSET + i * Long.BYTES);
                 hash = 31 * hash + (int) (address ^ (address >>> 32));
             }
-            int index = hash & (BUCKETS - 1);
-            for (int probe = 0; probe < BUCKETS; probe++) {
-                int bucket = HEADER_BYTES + index * BUCKET_BYTES;
-                int bucketLength = table.readInt(bucket + BUCKET_LENGTH);
-                if (bucketLength == 0) {
-                    long arenaUsed = table.readLong(ARENA_USED_OFFSET);
-                    if (arenaUsed + length > ARENA_LONGS) {
-                        table.writeLong(DROPPED_OFFSET, table.readLong(DROPPED_OFFSET) + 1);
-                        return;
-                    }
-                    int arenaBase = HEADER_BYTES + BUCKETS * BUCKET_BYTES;
-                    for (int i = 0; i < length; i++) {
-                        table.writeLong(arenaBase + (int) (arenaUsed + i) * Long.BYTES, table.readLong(SCRATCH_OFFSET + i * Long.BYTES));
-                    }
-                    table.writeLong(ARENA_USED_OFFSET, arenaUsed + length);
-                    table.writeLong(DISTINCT_OFFSET, table.readLong(DISTINCT_OFFSET) + 1);
-                    table.writeInt(bucket + BUCKET_HASH, hash);
-                    table.writeInt(bucket + BUCKET_LENGTH, length);
-                    table.writeLong(bucket + BUCKET_ARENA, arenaUsed);
-                    table.writeLong(bucket + BUCKET_COUNT, 1);
-                    return;
-                }
-                if (bucketLength == length && table.readInt(bucket + BUCKET_HASH) == hash && sameAddresses(table, bucket, length)) {
-                    table.writeLong(bucket + BUCKET_COUNT, table.readLong(bucket + BUCKET_COUNT) + 1);
-                    return;
-                }
-                index = (index + 1) & (BUCKETS - 1);
+            int bucket = findBucket(table, hash, length);
+            Pointer buckets = table.readWord(BUCKETS_OFFSET);
+            if (bucket >= 0 && buckets.readInt(bucket + BUCKET_LENGTH) != 0) {
+                buckets.writeLong(bucket + BUCKET_COUNT, buckets.readLong(bucket + BUCKET_COUNT) + 1);
+                return;
             }
-            table.writeLong(DROPPED_OFFSET, table.readLong(DROPPED_OFFSET) + 1);
+            long distinct = table.readLong(DISTINCT_OFFSET);
+            if (bucket < 0 || (distinct + 1) * 2 > table.readLong(BUCKET_MASK_OFFSET) + 1) {
+                if (!growBuckets(table)) {
+                    table.writeLong(DROPPED_OFFSET, table.readLong(DROPPED_OFFSET) + 1);
+                    return;
+                }
+                bucket = findBucket(table, hash, length);
+                buckets = table.readWord(BUCKETS_OFFSET);
+            }
+            long arenaUsed = table.readLong(ARENA_USED_OFFSET);
+            if (arenaUsed + length > table.readLong(ARENA_CAPACITY_OFFSET) && !growArena(table, arenaUsed + length)) {
+                table.writeLong(DROPPED_OFFSET, table.readLong(DROPPED_OFFSET) + 1);
+                return;
+            }
+            Pointer arena = table.readWord(ARENA_OFFSET);
+            for (int i = 0; i < length; i++) {
+                arena.writeLong((int) (arenaUsed + i) * Long.BYTES, table.readLong(SCRATCH_OFFSET + i * Long.BYTES));
+            }
+            table.writeLong(ARENA_USED_OFFSET, arenaUsed + length);
+            table.writeLong(DISTINCT_OFFSET, distinct + 1);
+            buckets.writeInt(bucket + BUCKET_HASH, hash);
+            buckets.writeInt(bucket + BUCKET_LENGTH, length);
+            buckets.writeLong(bucket + BUCKET_ARENA, arenaUsed);
+            buckets.writeLong(bucket + BUCKET_COUNT, 1);
+        }
+
+        /**
+         * The bucket, as a byte offset into the bucket array, that holds the scratch stack, or else
+         * the empty bucket where it goes; -1 if there is neither, which a table that is at most
+         * half full never has.
+         */
+        @Uninterruptible(reason = "Called from uninterruptible code.", mayBeInlined = true)
+        private static int findBucket(Pointer table, int hash, int length) {
+            Pointer buckets = table.readWord(BUCKETS_OFFSET);
+            int mask = (int) table.readLong(BUCKET_MASK_OFFSET);
+            int index = hash & mask;
+            for (int probe = 0; probe <= mask; probe++) {
+                int bucket = index * BUCKET_BYTES;
+                int bucketLength = buckets.readInt(bucket + BUCKET_LENGTH);
+                if (bucketLength == 0 || (bucketLength == length && buckets.readInt(bucket + BUCKET_HASH) == hash && sameAddresses(table, buckets, bucket, length))) {
+                    return bucket;
+                }
+                index = (index + 1) & mask;
+            }
+            return -1;
         }
 
         @Uninterruptible(reason = "Called from uninterruptible code.", mayBeInlined = true)
-        private static boolean sameAddresses(Pointer table, int bucket, int length) {
-            int arenaBase = HEADER_BYTES + BUCKETS * BUCKET_BYTES + (int) table.readLong(bucket + BUCKET_ARENA) * Long.BYTES;
+        private static boolean sameAddresses(Pointer table, Pointer buckets, int bucket, int length) {
+            Pointer arena = table.readWord(ARENA_OFFSET);
+            Pointer stack = arena.add(Word.unsigned(buckets.readLong(bucket + BUCKET_ARENA) * Long.BYTES));
             for (int i = 0; i < length; i++) {
-                if (table.readLong(arenaBase + i * Long.BYTES) != table.readLong(SCRATCH_OFFSET + i * Long.BYTES)) {
+                if (stack.readLong(i * Long.BYTES) != table.readLong(SCRATCH_OFFSET + i * Long.BYTES)) {
                     return false;
                 }
             }
+            return true;
+        }
+
+        /**
+         * Doubles the buckets of {@code table} unless they are at {@link #MAX_BUCKETS}: moves every
+         * stack to a new bucket array by the hash it keeps, and frees the old one. Returns whether
+         * the table grew.
+         */
+        @Uninterruptible(reason = "Called from uninterruptible code.", mayBeInlined = true)
+        private static boolean growBuckets(Pointer table) {
+            long count = table.readLong(BUCKET_MASK_OFFSET) + 1;
+            if (count >= MAX_BUCKETS) {
+                return false;
+            }
+            Pointer grown = UntrackedNullableNativeMemory.calloc(Word.unsigned(count * 2 * BUCKET_BYTES));
+            if (grown.isNull()) {
+                return false;
+            }
+            Pointer buckets = table.readWord(BUCKETS_OFFSET);
+            int mask = (int) (count * 2 - 1);
+            for (int from = 0; from < count; from++) {
+                int source = from * BUCKET_BYTES;
+                int length = buckets.readInt(source + BUCKET_LENGTH);
+                if (length == 0) {
+                    continue;
+                }
+                int hash = buckets.readInt(source + BUCKET_HASH);
+                int index = hash & mask;
+                while (grown.readInt(index * BUCKET_BYTES + BUCKET_LENGTH) != 0) {
+                    index = (index + 1) & mask;
+                }
+                int target = index * BUCKET_BYTES;
+                grown.writeInt(target + BUCKET_HASH, hash);
+                grown.writeInt(target + BUCKET_LENGTH, length);
+                grown.writeLong(target + BUCKET_COUNT, buckets.readLong(source + BUCKET_COUNT));
+                grown.writeLong(target + BUCKET_ARENA, buckets.readLong(source + BUCKET_ARENA));
+            }
+            table.writeWord(BUCKETS_OFFSET, grown);
+            table.writeLong(BUCKET_MASK_OFFSET, mask);
+            UntrackedNullableNativeMemory.free(buckets);
+            return true;
+        }
+
+        /**
+         * Doubles the arena of {@code table}, as often as it takes to hold {@code needed}
+         * addresses, unless that takes it past {@link #MAX_ARENA_LONGS}. Returns whether the arena
+         * now holds them.
+         */
+        @Uninterruptible(reason = "Called from uninterruptible code.", mayBeInlined = true)
+        private static boolean growArena(Pointer table, long needed) {
+            long capacity = table.readLong(ARENA_CAPACITY_OFFSET);
+            while (capacity < needed && capacity < MAX_ARENA_LONGS) {
+                capacity *= 2;
+            }
+            if (capacity < needed) {
+                return false;
+            }
+            Pointer arena = table.readWord(ARENA_OFFSET);
+            Pointer grown = UntrackedNullableNativeMemory.realloc(arena, Word.unsigned(capacity * Long.BYTES));
+            if (grown.isNull()) {
+                return false;
+            }
+            table.writeWord(ARENA_OFFSET, grown);
+            table.writeLong(ARENA_CAPACITY_OFFSET, capacity);
             return true;
         }
     }
@@ -508,16 +644,18 @@ public final class StackSampleRecorder implements ThreadListener {
         discardedSamples = 0;
         CodeInfoDecoder.FrameInfoCursor cursor = new CodeInfoDecoder.FrameInfoCursor();
         for (Pointer table = TABLES.get().readWord(0); table.isNonNull(); table = table.readWord(NEXT_OFFSET)) {
-            int arenaBase = HEADER_BYTES + BUCKETS * BUCKET_BYTES;
-            for (int b = 0; b < BUCKETS; b++) {
-                int bucket = HEADER_BYTES + b * BUCKET_BYTES;
-                int length = table.readInt(bucket + BUCKET_LENGTH);
+            Pointer buckets = table.readWord(BUCKETS_OFFSET);
+            Pointer arena = table.readWord(ARENA_OFFSET);
+            int bucketCount = (int) table.readLong(BUCKET_MASK_OFFSET) + 1;
+            for (int b = 0; b < bucketCount; b++) {
+                int bucket = b * BUCKET_BYTES;
+                int length = buckets.readInt(bucket + BUCKET_LENGTH);
                 if (length == 0) {
                     continue;
                 }
-                long count = table.readLong(bucket + BUCKET_COUNT);
-                int arena = arenaBase + (int) table.readLong(bucket + BUCKET_ARENA) * Long.BYTES;
-                DecodedStack key = decode(cursor, table, arena, length, count);
+                long count = buckets.readLong(bucket + BUCKET_COUNT);
+                Pointer stack = arena.add(Word.unsigned(buckets.readLong(bucket + BUCKET_ARENA) * Long.BYTES));
+                DecodedStack key = decode(cursor, stack, length, count);
                 if (key != null) {
                     merged.computeIfAbsent(key, _ -> new long[1])[0] += count;
                 }
@@ -542,14 +680,16 @@ public final class StackSampleRecorder implements ThreadListener {
      * code of the image is decoded: the code info of runtime-compiled code can be freed, and its
      * addresses reused, by the time the dump decodes them. A chain is cut at the first address
      * outside the image code and the inner part is kept as a truncated stack; a chain whose
-     * innermost address is outside the image code is discarded. Both are counted, by samples.
+     * innermost address is outside the image code is discarded. Both are counted, by samples. A
+     * chain that decodes to more frames than {@link IprofFormat#MAX_SAMPLED_STACK_DEPTH}, which the
+     * iprof parser rejects, keeps that many inner frames, as a truncated stack.
      */
-    private static DecodedStack decode(CodeInfoDecoder.FrameInfoCursor cursor, Pointer table, int arena, int length, long count) {
+    private static DecodedStack decode(CodeInfoDecoder.FrameInfoCursor cursor, Pointer stack, int length, long count) {
         List<ProfileFrame> frames = new ArrayList<>();
         boolean seenApplicationFrame = false;
         boolean truncated = false;
         for (int i = 0; i < length; i++) {
-            long address = table.readLong(arena + i * Long.BYTES);
+            long address = stack.readLong(i * Long.BYTES);
             if (address == TRUNCATION_MARKER) {
                 truncated = true;
                 break;
@@ -578,6 +718,11 @@ public final class StackSampleRecorder implements ThreadListener {
                 }
                 seenApplicationFrame = true;
                 frames.add(new ProfileFrame(methodDescriptor(className, frame.getSourceMethodName(), frame.getSourceMethodSignature()), frame.getBci()));
+            }
+            if (frames.size() > IprofFormat.MAX_SAMPLED_STACK_DEPTH) {
+                frames.subList(IprofFormat.MAX_SAMPLED_STACK_DEPTH, frames.size()).clear();
+                truncated = true;
+                break;
             }
         }
         return frames.isEmpty() ? null : new DecodedStack(frames, truncated);

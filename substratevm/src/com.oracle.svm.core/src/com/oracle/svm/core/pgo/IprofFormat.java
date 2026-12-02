@@ -76,6 +76,15 @@ public final class IprofFormat {
     public static final char FRAME_SEPARATOR = '<';
     public static final char METHOD_BCI_SEPARATOR = ':';
 
+    /**
+     * The most frames of a {@link #SAMPLING_PROFILES} stack that the parser accepts. The sampler
+     * walks at most 512 physical frames, each of which can stand for several inlined frames; the
+     * dump keeps at most this many frames of a decoded stack and marks a cut one truncated, so
+     * that a profile of a {@code --pgo-instrument} image always parses. The deepest sampled stack
+     * of the PGO campaigns so far has 974 frames.
+     */
+    public static final int MAX_SAMPLED_STACK_DEPTH = 4096;
+
     private IprofFormat() {
     }
 }
