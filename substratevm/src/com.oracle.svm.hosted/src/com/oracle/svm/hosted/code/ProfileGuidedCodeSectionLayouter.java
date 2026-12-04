@@ -41,6 +41,7 @@ import com.oracle.svm.shared.option.HostedOptionKey;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.BuildtimeAccessOnly;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.NoLayeredCallbacks;
 import com.oracle.svm.shared.singletons.traits.SingletonTraits;
+import com.oracle.svm.shared.util.LogUtils;
 
 import jdk.graal.compiler.code.CompilationResult;
 import jdk.graal.compiler.options.Option;
@@ -90,6 +91,9 @@ final class ProfileGuidedCodeSectionLayouter implements CodeSectionLayouter {
 
         int maxCalleeBytes = Options.PGOLayoutAffinityMaxCalleeBytes.getValue();
         if (maxCalleeBytes <= 0) {
+            if (PGOProfileUseFeature.testDiagnostics()) {
+                reportLayout(compilations, ordered, hotness != null, callCounts, 0);
+            }
             return ordered;
         }
 
@@ -100,6 +104,7 @@ final class ProfileGuidedCodeSectionLayouter implements CodeSectionLayouter {
 
         List<HostedMethod> result = new ArrayList<>(ordered.size());
         Set<HostedMethod> placed = new HashSet<>();
+        int affinityPlacements = 0;
         for (HostedMethod method : ordered) {
             if (!placed.add(method)) {
                 continue;
@@ -110,11 +115,32 @@ final class ProfileGuidedCodeSectionLayouter implements CodeSectionLayouter {
                 for (HostedMethod callee : callees.get(method)) {
                     if (placed.add(callee)) {
                         result.add(callee);
+                        affinityPlacements++;
                     }
                 }
             }
         }
+        if (PGOProfileUseFeature.testDiagnostics()) {
+            reportLayout(compilations, result, hotness != null, callCounts, affinityPlacements);
+        }
         return result;
+    }
+
+    /**
+     * Prints the final order for the {@code pgo end-to-end} gate task, with
+     * {@code PGOTestDiagnostics}: how many methods sit at another position than in the order by
+     * name, and how many callees the affinity pull placed.
+     */
+    private static void reportLayout(Map<HostedMethod, CompilationResult> compilations, List<HostedMethod> result, boolean samples, boolean callCounts, int affinityPlacements) {
+        List<HostedMethod> byName = compilations.keySet().stream().sorted(Comparator.comparing(ProfileGuidedCodeSectionLayouter::name)).toList();
+        int moved = 0;
+        for (int i = 0; i < result.size(); i++) {
+            if (result.get(i) != byName.get(i)) {
+                moved++;
+            }
+        }
+        LogUtils.prefixInfo("PGO", "layout: methods=%d, samples=%s, call-counts=%s, positions changed=%d, affinity placements=%d",
+                        result.size(), samples, callCounts, moved, affinityPlacements);
     }
 
     /** Direct call targets of one compilation, in code order, that are small enough to pull in. */

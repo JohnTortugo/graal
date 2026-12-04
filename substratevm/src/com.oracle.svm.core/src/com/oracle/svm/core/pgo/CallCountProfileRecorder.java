@@ -53,6 +53,7 @@ import com.oracle.svm.guest.staging.core.threadlocal.FastThreadLocalInt;
 import com.oracle.svm.guest.staging.core.threadlocal.FastThreadLocalWord;
 import com.oracle.svm.guest.staging.snippets.SubstrateForeignCallTarget;
 import com.oracle.svm.shared.Uninterruptible;
+import com.oracle.svm.shared.util.SubstrateUtil;
 
 import jdk.graal.compiler.core.common.spi.ForeignCallDescriptor;
 import jdk.graal.compiler.graph.Node.ConstantNodeParameter;
@@ -141,6 +142,11 @@ public final class CallCountProfileRecorder implements ThreadListener {
     /** Call edges by counter index. Switch successors take indexes too but have no entry here. */
     private static final ConcurrentMap<Integer, CallCountProfileKey> KEYS = new ConcurrentHashMap<>();
     private static final AtomicInteger NEXT_INDEX = new AtomicInteger();
+    /**
+     * Counts made on the host, where there are no native tables: the writer tests
+     * ({@code IprofWriterTest}) count through {@link #incrementHosted} and read through the snapshot.
+     */
+    private static final ConcurrentMap<Integer, Long> HOSTED_COUNTS = SubstrateUtil.HOSTED ? new ConcurrentHashMap<>() : null;
     /**
      * Call edges are created after analysis, during compilation. This placeholder, created when the
      * class is initialized at build time, lets the analysis see a numbered
@@ -257,6 +263,11 @@ public final class CallCountProfileRecorder implements ThreadListener {
             TABLE.set(isolateThread, Word.nullPointer());
             UntrackedNullableNativeMemory.free(table);
         }
+    }
+
+    /** Counts one execution of counter {@code counterIndex} in {@link #HOSTED_COUNTS}, for the writer tests. */
+    static void incrementHosted(int counterIndex) {
+        HOSTED_COUNTS.merge(counterIndex, 1L, Long::sum);
     }
 
     /**
@@ -610,9 +621,25 @@ public final class CallCountProfileRecorder implements ThreadListener {
      * Takes a snapshot at a safepoint: folds the live threads' tables into the shared table and takes
      * the shared table over as the snapshot, which {@link #getCount} and {@link #statistics} read in
      * place. It copies nothing, so it needs no memory for a copy, and it runs no instrumented code.
+     * On the host, which has no tables, the snapshot reads {@link #HOSTED_COUNTS} instead.
      */
     private static void takeSnapshot() {
+        if (SubstrateUtil.HOSTED) {
+            takeHostedSnapshot();
+            return;
+        }
         ProfileSnapshotOperation.take(null, true, false);
+    }
+
+    /** The totals of {@link #HOSTED_COUNTS}, which {@link #getCount} then reads on the host. */
+    private static void takeHostedSnapshot() {
+        long total = 0;
+        for (long count : HOSTED_COUNTS.values()) {
+            total += count;
+        }
+        snapshotTotal = total;
+        snapshotDropped = 0;
+        snapshotTaken = true;
     }
 
     /**
@@ -691,6 +718,9 @@ public final class CallCountProfileRecorder implements ThreadListener {
     public static long getCount(int counterIndex) {
         if (!snapshotTaken) {
             takeSnapshot();
+        }
+        if (SubstrateUtil.HOSTED) {
+            return HOSTED_COUNTS.getOrDefault(counterIndex, 0L);
         }
         return countInSnapshot((counterIndex + 1) & 0xffffffffL);
     }

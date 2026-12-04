@@ -90,7 +90,7 @@ public final class IprofProfileResolver {
      * @param typeNamesById the profile's {@code types} table: type names by type id
      * @return the descriptor, or {@code null} if a referenced type id is missing
      */
-    static String descriptorForProfileMethod(ProfileMethod method, Map<Integer, String> typeNamesById) {
+    public static String descriptorForProfileMethod(ProfileMethod method, Map<Integer, String> typeNamesById) {
         String declaring = descriptorForTypeId(method.declaringTypeId(), typeNamesById);
         String returnType = descriptorForTypeId(method.returnTypeId(), typeNamesById);
         if (declaring == null || returnType == null) {

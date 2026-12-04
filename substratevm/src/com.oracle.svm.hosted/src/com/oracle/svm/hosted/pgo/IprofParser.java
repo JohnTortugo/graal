@@ -175,7 +175,7 @@ public final class IprofParser {
      * @param records the {@code [typeId, count]} pairs: per type, how many monitor enters locked an
      *            object of that type, over the whole program
      */
-    record MonitorEntry(long[] records) {
+    public record MonitorEntry(long[] records) {
     }
 
     /**
@@ -335,7 +335,7 @@ public final class IprofParser {
          *
          * @return the entries; unmodifiable
          */
-        List<MonitorEntry> monitorEntries() {
+        public List<MonitorEntry> monitorEntries() {
             return monitorEntries;
         }
 
@@ -344,7 +344,7 @@ public final class IprofParser {
          *
          * @return {@code true} if the section is present
          */
-        boolean monitorProfilesRecorded() {
+        public boolean monitorProfilesRecorded() {
             return monitorProfilesRecorded;
         }
 
