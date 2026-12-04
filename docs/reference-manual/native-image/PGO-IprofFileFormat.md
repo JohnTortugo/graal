@@ -669,7 +669,7 @@ with no need for instrumentation.
 This also means that the contexts contained in the sampling profiles are not partial,
 but are in fact the entire call stack at the moment of sampling.
 This means that it is normal and expected to see much longer contexts in the sampling profiles when compared to the other profiles.
-A stack that the sampler could not record in full, because it is deeper than the 64 frames that the sampler records or because it passes through code that is not in the image, has the optional field `"truncated": true`.
+A stack that the sampler could not record in full, because it is deeper than the 512 physical frames that the sampler records, because it decodes to more than the 4096 frames that `--pgo` accepts in a sampled stack, or because it passes through code that is not in the image, has the optional field `"truncated": true`.
 The outermost frame of such a context is not the entry point of the stack, and `--pgo` does not use it as one.
 Files without the field hold complete stacks.
 

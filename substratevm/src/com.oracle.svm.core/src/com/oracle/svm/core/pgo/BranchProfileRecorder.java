@@ -25,6 +25,7 @@
 package com.oracle.svm.core.pgo;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,6 +42,7 @@ import com.oracle.svm.guest.staging.c.CGlobalDataFactory;
 import com.oracle.svm.guest.staging.core.heap.UnknownPrimitiveField;
 import com.oracle.svm.shared.BuildPhaseProvider.AfterCompilation;
 import com.oracle.svm.shared.Uninterruptible;
+import com.oracle.svm.shared.util.SubstrateUtil;
 
 import jdk.graal.compiler.nodes.NamedLocationIdentity;
 import jdk.internal.misc.Unsafe;
@@ -94,6 +96,9 @@ public final class BranchProfileRecorder {
 
     /** Merged view (shared totals + live threads) that the writer reads; null until the first dump takes it. */
     private static long[] snapshot;
+
+    /** Counts of {@link #incrementHosted} on the host, sized on demand; never used in an image. */
+    private static long[] hostedCounts;
 
     /** Whether the image counts branches; false with {@code -H:-PGOProfileBranches}. Set at build time. */
     private static boolean enabled;
@@ -203,6 +208,23 @@ public final class BranchProfileRecorder {
         block.writeLong(offset, block.readLong(offset, COUNTER_LOCATION) + 1, COUNTER_LOCATION);
     }
 
+    /**
+     * Counts into {@link #hostedCounts}, for the writer tests ({@code IprofWriterTest}), which run
+     * on the host and so without the counter blocks.
+     */
+    static void incrementHosted(int counterIndex, boolean onTrueSuccessor) {
+        hostedCounts()[counterIndex * COUNTERS_PER_BRANCH + (onTrueSuccessor ? TRUE_OFFSET : FALSE_OFFSET)]++;
+    }
+
+    /** The host counts, grown to cover every counter created so far. */
+    private static synchronized long[] hostedCounts() {
+        int slots = nextCounterIndex.get() * COUNTERS_PER_BRANCH;
+        if (hostedCounts == null || hostedCounts.length < slots) {
+            hostedCounts = hostedCounts == null ? new long[slots] : Arrays.copyOf(hostedCounts, slots);
+        }
+        return hostedCounts;
+    }
+
     /** Address of shared slot 0; a link-time constant. */
     @Uninterruptible(reason = "Called from uninterruptible code.", mayBeInlined = true)
     static Pointer sharedCounts() {
@@ -270,6 +292,9 @@ public final class BranchProfileRecorder {
     }
 
     private static long[] readableCounts() {
+        if (SubstrateUtil.HOSTED) {
+            return hostedCounts();
+        }
         if (snapshot == null) {
             takeSnapshot();
         }

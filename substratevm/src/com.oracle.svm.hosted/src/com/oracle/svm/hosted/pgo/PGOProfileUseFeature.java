@@ -37,6 +37,9 @@ import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
 import org.graalvm.collections.EconomicMap;
@@ -72,9 +75,11 @@ import com.oracle.svm.shared.option.SubstrateOptionsParser;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.BuildtimeAccessOnly;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.NoLayeredCallbacks;
 import com.oracle.svm.shared.singletons.traits.SingletonTraits;
+import com.oracle.svm.shared.util.ClassUtil;
 import com.oracle.svm.shared.util.LogUtils;
 
 import jdk.graal.compiler.core.common.GraalOptions;
+import jdk.graal.compiler.duplication.phases.MethodDuplicationPhase;
 import jdk.graal.compiler.graph.NodeSourcePosition;
 import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.ValueNode;
@@ -140,6 +145,11 @@ public final class PGOProfileUseFeature implements InternalFeature {
         @Option(help = "Print detailed statistics on how the profile was resolved and applied. By default one summary line is printed.")//
         static final HostedOptionKey<Boolean> PGOPrintStatistics = new HostedOptionKey<>(false);
 
+        /** The {@code pgo end-to-end} gate task turns this on and checks the counters it prints. */
+        @Option(help = "Count what the profile-guided add-ons did (hot-root inlining boosts, intrinsics emitted inline, code positions moved) " +
+                       "and print the counts with the statistics. For the PGO tests.")//
+        static final HostedOptionKey<Boolean> PGOTestDiagnostics = new HostedOptionKey<>(false);
+
         /** Off to keep the monitor fields that the analysis asks for, as without a profile. */
         @APIOption(name = "pgo-monitor-fields")//
         @Option(help = "Use monitorProfiles to omit inline monitor fields from synchronized types not observed during training. " +
@@ -173,6 +183,19 @@ public final class PGOProfileUseFeature implements InternalFeature {
         }
     }
 
+    /** Roots that {@link HotRootIntrinsicInliningPolicy} was asked about, with {@code PGOTestDiagnostics}. */
+    private static final AtomicLong INTRINSIC_INLINE_QUERIES = new AtomicLong();
+    /** Roots that {@link HotRootIntrinsicInliningPolicy} selected, with {@code PGOTestDiagnostics}. */
+    private static final AtomicLong INTRINSIC_INLINE_ROOTS = new AtomicLong();
+    /**
+     * The intrinsic node classes {@link HotRootIntrinsicInliningPolicy} was asked about, with
+     * {@code PGOTestDiagnostics}. The backends ask only about the classes that
+     * {@link IntrinsicInliningPolicy#isInlineable} accepts.
+     */
+    private static final Set<String> INTRINSIC_INLINE_QUERIED_KINDS = ConcurrentHashMap.newKeySet();
+    /** The intrinsic node classes {@link HotRootIntrinsicInliningPolicy} selected, with {@code PGOTestDiagnostics}. */
+    private static final Set<String> INTRINSIC_INLINE_SELECTED_KINDS = ConcurrentHashMap.newKeySet();
+
     /** Emits intrinsics inline in compilation roots the sampling profile shows to be hot. */
     @SingletonTraits(access = BuildtimeAccessOnly.class, layeredCallbacks = NoLayeredCallbacks.class)
     private static final class HotRootIntrinsicInliningPolicy implements IntrinsicInliningPolicy {
@@ -191,7 +214,16 @@ public final class PGOProfileUseFeature implements InternalFeature {
             if (!(compilationRoot instanceof HostedMethod hosted)) {
                 return false;
             }
-            return hotness.inclusiveTimeShare(hosted) >= minInclusiveShare;
+            boolean inline = hotness.inclusiveTimeShare(hosted) >= minInclusiveShare;
+            if (testDiagnostics()) {
+                INTRINSIC_INLINE_QUERIES.incrementAndGet();
+                INTRINSIC_INLINE_QUERIED_KINDS.add(ClassUtil.getUnqualifiedName(intrinsic.getClass()));
+                if (inline) {
+                    INTRINSIC_INLINE_ROOTS.incrementAndGet();
+                    INTRINSIC_INLINE_SELECTED_KINDS.add(ClassUtil.getUnqualifiedName(intrinsic.getClass()));
+                }
+            }
+            return inline;
         }
     }
 
@@ -270,6 +302,15 @@ public final class PGOProfileUseFeature implements InternalFeature {
      */
     private static boolean printStatistics() {
         return Options.PGOPrintStatistics.getValue();
+    }
+
+    /**
+     * Whether to count and print what the add-ons did, for the {@code pgo end-to-end} gate task.
+     *
+     * @return the value of {@code PGOTestDiagnostics}
+     */
+    public static boolean testDiagnostics() {
+        return Options.PGOTestDiagnostics.getValue();
     }
 
     @Override
@@ -789,6 +830,13 @@ public final class PGOProfileUseFeature implements InternalFeature {
         reportApplication(profilesLookup);
         if (samplingHotness != null) {
             info("sampling hotness: %d compilation roots with samples, %d without", samplingHotness.sampledRootCount(), samplingHotness.unsampledRootCount());
+        }
+        if (testDiagnostics()) {
+            info("hot-root policy: %d boosted cutoff/parent decisions", SubstratePolicyFactory.hotRootBoostedDecisions());
+            info("intrinsic inlining: %d hosted roots queried, %d selected for inline emission", INTRINSIC_INLINE_QUERIES.get(), INTRINSIC_INLINE_ROOTS.get());
+            info("intrinsic inlining kinds: queried=%s selected=%s", new TreeSet<>(INTRINSIC_INLINE_QUERIED_KINDS), new TreeSet<>(INTRINSIC_INLINE_SELECTED_KINDS));
+            MethodDuplicationPhase.ProfileStatistics duplication = MethodDuplicationPhase.profileStatistics();
+            info("method duplication: profiled-cold skipped=%d, profiled-hot run=%d, completed=%d", duplication.coldSkipped(), duplication.hotRun(), duplication.duplicated());
         }
         info("receiver specialization: %s", SubstratePriorityInliningPhase.receiverSpecializationStatistics());
         info("exact receiver sets: %s", SubstratePriorityInliningPhase.exactReceiverSetStatistics());

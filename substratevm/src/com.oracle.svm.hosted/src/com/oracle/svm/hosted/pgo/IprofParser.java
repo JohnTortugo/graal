@@ -91,13 +91,6 @@ public final class IprofParser {
      */
     public static final int MAX_CONTEXT_DEPTH = 1024;
 
-    /**
-     * The most frames of a {@code samplingProfiles} stack. The sampler walks at most 64 physical
-     * frames, each of which can stand for several inlined frames. The deepest sampled stack of the
-     * PGO campaigns so far has 829 frames.
-     */
-    public static final int MAX_SAMPLED_STACK_DEPTH = 4096;
-
     /** Signals that an iprof stream is not well-formed or is an unsupported version. */
     public static final class IprofFormatException extends RuntimeException {
         /** The serialization version of this exception class. */
@@ -182,7 +175,7 @@ public final class IprofParser {
      * @param records the {@code [typeId, count]} pairs: per type, how many monitor enters locked an
      *            object of that type, over the whole program
      */
-    record MonitorEntry(long[] records) {
+    public record MonitorEntry(long[] records) {
     }
 
     /**
@@ -245,8 +238,8 @@ public final class IprofParser {
          * @param monitorProfilesRecorded whether the file has a {@code monitorProfiles} section
          * @throws IprofFormatException if the counts of a section add up to more than
          *             {@link Long#MAX_VALUE}, as the class comment describes, or a context has more
-         *             frames than {@link #MAX_CONTEXT_DEPTH} or {@link #MAX_SAMPLED_STACK_DEPTH}
-         *             allow
+         *             frames than {@link #MAX_CONTEXT_DEPTH} or
+         *             {@link IprofFormat#MAX_SAMPLED_STACK_DEPTH} allow
          */
         ParsedIprofProfile(String version, Map<Integer, String> typeNamesById, Map<Integer, ProfileMethod> methodsById,
                         List<ConditionalEntry> conditionalEntries,
@@ -262,7 +255,7 @@ public final class IprofParser {
             checkDepth(IprofFormat.CONDITIONAL_PROFILES, MAX_CONTEXT_DEPTH, conditionalEntries.stream().map(ConditionalEntry::context));
             checkDepth(IprofFormat.CALL_COUNT_PROFILES, MAX_CONTEXT_DEPTH, callCountEntries.stream().map(CallCountEntry::context));
             checkDepth(IprofFormat.VIRTUAL_INVOKE_PROFILES, MAX_CONTEXT_DEPTH, virtualInvokeEntries.stream().map(VirtualInvokeEntry::context));
-            checkDepth(IprofFormat.SAMPLING_PROFILES, MAX_SAMPLED_STACK_DEPTH, samplingEntries.stream().map(SamplingEntry::context));
+            checkDepth(IprofFormat.SAMPLING_PROFILES, IprofFormat.MAX_SAMPLED_STACK_DEPTH, samplingEntries.stream().map(SamplingEntry::context));
             this.version = version;
             this.typeNamesById = Collections.unmodifiableMap(typeNamesById);
             this.methodsById = Collections.unmodifiableMap(methodsById);
@@ -342,7 +335,7 @@ public final class IprofParser {
          *
          * @return the entries; unmodifiable
          */
-        List<MonitorEntry> monitorEntries() {
+        public List<MonitorEntry> monitorEntries() {
             return monitorEntries;
         }
 
@@ -351,7 +344,7 @@ public final class IprofParser {
          *
          * @return {@code true} if the section is present
          */
-        boolean monitorProfilesRecorded() {
+        public boolean monitorProfilesRecorded() {
             return monitorProfilesRecorded;
         }
 

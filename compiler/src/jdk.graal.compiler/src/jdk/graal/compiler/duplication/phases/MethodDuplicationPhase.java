@@ -31,6 +31,7 @@ import static jdk.graal.compiler.core.common.GraalOptions.MaximumDesiredSize;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.graalvm.collections.EconomicMap;
 import org.graalvm.collections.EconomicSet;
@@ -158,7 +159,27 @@ public class MethodDuplicationPhase extends BasePhase<CoreProviders> {
         @Option(help = "Skip duplication in compilation units whose profiled self time is below HotCodeMinSelfTime. Has no effect without self-time data, as in a JIT.", type = OptionType.Expert)
         public static final OptionKey<Boolean> OptMethodDuplicationHotOnly = new OptionKey<>(true);
 
+        @Option(help = "Count how often the profile gates duplication and how often it completes, for the PGO tests.", type = OptionType.Debug)
+        public static final OptionKey<Boolean> TrackProfileEffects = new OptionKey<>(false);
+
         // @formatter:on
+    }
+
+    /** Counters of {@link Options#TrackProfileEffects}; they stay 0 when it is off. */
+    private static final AtomicLong PROFILE_COLD_SKIPPED = new AtomicLong();
+    private static final AtomicLong PROFILE_HOT_RUN = new AtomicLong();
+    private static final AtomicLong PROFILE_DUPLICATED = new AtomicLong();
+
+    /**
+     * What {@link Options#TrackProfileEffects} counted: graphs skipped as profiled cold, profiled
+     * graphs the phase ran on, and profiled graphs it ran to the end on.
+     */
+    public record ProfileStatistics(long coldSkipped, long hotRun, long duplicated) {
+    }
+
+    /** Gets the counters of {@link Options#TrackProfileEffects}. */
+    public static ProfileStatistics profileStatistics() {
+        return new ProfileStatistics(PROFILE_COLD_SKIPPED.get(), PROFILE_HOT_RUN.get(), PROFILE_DUPLICATED.get());
     }
 
     /** Whether the graph's profile gives self time, as a profile-guided build's profile does. */
@@ -189,9 +210,16 @@ public class MethodDuplicationPhase extends BasePhase<CoreProviders> {
 
     @Override
     protected void run(StructuredGraph graph, CoreProviders context) {
+        boolean trackProfileEffects = Options.TrackProfileEffects.getValue(graph.getOptions()) && hasSelfTime(graph);
         if (Options.OptMethodDuplicationHotOnly.getValue(graph.getOptions()) && isProfiledAsCold(graph)) {
+            if (trackProfileEffects) {
+                PROFILE_COLD_SKIPPED.incrementAndGet();
+            }
             /* Duplication trades code size for a denser hot path, which pays off only in hot code. */
             return;
+        }
+        if (trackProfileEffects) {
+            PROFILE_HOT_RUN.incrementAndGet();
         }
 
         int initialSize = graph.getNodeCount();
@@ -291,6 +319,9 @@ public class MethodDuplicationPhase extends BasePhase<CoreProviders> {
         canonicalizer.apply(graph, context);
         debug.dump(DebugContext.VERBOSE_LEVEL, graph, "After removing anchors and opaque nodes");
         assert GraphOrder.assertSchedulableGraph(graph);
+        if (trackProfileEffects) {
+            PROFILE_DUPLICATED.incrementAndGet();
+        }
     }
 
     /**

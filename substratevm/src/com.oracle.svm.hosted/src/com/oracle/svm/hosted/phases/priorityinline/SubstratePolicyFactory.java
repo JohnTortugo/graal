@@ -55,6 +55,7 @@ import org.graalvm.nativeimage.Platforms;
 import com.oracle.svm.core.interpreter.InterpreterSupport;
 import com.oracle.svm.hosted.BytecodeHandlerFeature;
 import com.oracle.svm.hosted.meta.HostedMethod;
+import com.oracle.svm.hosted.pgo.PGOProfileUseFeature;
 import com.oracle.svm.shared.option.HostedOptionKey;
 
 import jdk.graal.compiler.core.common.type.ObjectStamp;
@@ -127,6 +128,11 @@ public class SubstratePolicyFactory extends DefaultPolicyFactory {
         return new CompositeTuningPolicy(policies);
     }
 
+    /** Gets how often the hot-root boost applied, counted with {@code PGOTestDiagnostics}. */
+    public static long hotRootBoostedDecisions() {
+        return HotRootTuningPolicy.BOOSTED_DECISIONS.get();
+    }
+
     /**
      * Gives every call in a hot compilation root a larger inlining budget. The inliner values a call
      * by its frequency relative to one entry of the root and charges code size in absolute terms,
@@ -139,6 +145,9 @@ public class SubstratePolicyFactory extends DefaultPolicyFactory {
      * its size. Code growth stays bounded by the number of hot roots.
      */
     private static final class HotRootTuningPolicy extends TuningPolicy {
+        /** Boosted cutoff and parent decisions, counted with {@code PGOTestDiagnostics}. */
+        private static final AtomicLong BOOSTED_DECISIONS = new AtomicLong();
+
         private static double boost(CallTreeNode node) {
             CallTree callTree = node.callTree();
             if (!(callTree.inliningProvider() instanceof SubstrateInliningProvider inliningProvider)) {
@@ -152,6 +161,9 @@ public class SubstratePolicyFactory extends DefaultPolicyFactory {
             ResolvedJavaMethod rootMethod = callTree.root().getReadonlySubgraph().method();
             if (!(rootMethod instanceof HostedMethod root) || inliningProvider.inclusiveTimeShare(root) < inliningProvider.hotRootMinInclusiveShare(options)) {
                 return 1.0;
+            }
+            if (PGOProfileUseFeature.testDiagnostics()) {
+                BOOSTED_DECISIONS.incrementAndGet();
             }
             return boost;
         }
