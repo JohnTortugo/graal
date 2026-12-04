@@ -42,7 +42,7 @@ import jdk.vm.ci.meta.ResolvedJavaType;
  */
 public class SamplingHotnessTest {
     @Test
-    public void countsSelfSamplesAndExcludesIdleStacks() {
+    public void countsSelfAndInclusiveSamplesAndExcludesIdleStacks() {
         SamplingHotness.SampleAccounting<String> accounting = SamplingHotness.accountSamples(Map.of(
                         List.of("outer", "recursive", "recursive", "leaf"), 6L,
                         List.of("outer", "otherLeaf"), 4L,
@@ -52,6 +52,7 @@ public class SamplingHotnessTest {
         Assert.assertEquals(10, accounting.nonIdleSamples());
         Assert.assertEquals(10, accounting.idleSamples());
         Assert.assertEquals(Map.of("leaf", 6L, "otherLeaf", 4L), accounting.selfSamples());
+        Assert.assertEquals(Map.of("outer", 10L, "recursive", 6L, "leaf", 6L, "otherLeaf", 4L), accounting.inclusiveSamples());
     }
 
     @Test

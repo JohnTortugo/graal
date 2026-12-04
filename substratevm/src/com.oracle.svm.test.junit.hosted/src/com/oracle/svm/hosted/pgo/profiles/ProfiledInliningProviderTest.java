@@ -36,8 +36,8 @@ import jdk.graal.compiler.graph.NodeSourcePosition;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 
 /**
- * Unit tests for the call-count hotness of {@link ProfiledInliningProvider}: the calls through one
- * call edge of a compilation root per entry of that root.
+ * Unit tests for {@link ProfiledInliningProvider}: the thresholds of a hot context, and the
+ * call-count hotness, the calls through one call edge of a compilation root per entry of that root.
  */
 public class ProfiledInliningProviderTest {
     /**
@@ -59,6 +59,21 @@ public class ProfiledInliningProviderTest {
                         Set.of(IprofProfileResolverTest.BAR_DESC, CALLER_DESC));
         ResolvedJavaMethod bar = IprofProfileResolverTest.mockBarMethod();
         return ProfiledInliningProvider.callCountHotness(lookup, bar, new NodeSourcePosition(null, bar, 5), IprofProfileResolverTest.mockMethod("caller"));
+    }
+
+    @Test
+    public void selectsContextOnlyWhenAllThresholdsAreMet() {
+        Assert.assertTrue(ProfiledInliningProvider.isHotContext(0.05, 50, 5000, 0.05, 50, 5000));
+        Assert.assertFalse(ProfiledInliningProvider.isHotContext(0.049, 500, 5000, 0.05, 50, 5000));
+        Assert.assertFalse(ProfiledInliningProvider.isHotContext(0.5, 49, 5000, 0.05, 50, 5000));
+        Assert.assertFalse(ProfiledInliningProvider.isHotContext(0.5, 500, 4999, 0.05, 50, 5000));
+    }
+
+    @Test
+    public void neverSelectsAnUnobservedContext() {
+        Assert.assertFalse(ProfiledInliningProvider.isHotContext(0.0, 0, 5000, 0.0, 0, 0));
+        Assert.assertFalse(ProfiledInliningProvider.isHotContext(0.1, 0, 5000, 0.0, 0, 0));
+        Assert.assertFalse(ProfiledInliningProvider.isHotContext(0.0, 100, 5000, 0.0, 0, 0));
     }
 
     /**
