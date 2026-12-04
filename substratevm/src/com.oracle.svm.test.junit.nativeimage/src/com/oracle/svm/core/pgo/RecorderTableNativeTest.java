@@ -40,6 +40,8 @@ import org.junit.Test;
 import com.oracle.svm.core.annotate.Alias;
 import com.oracle.svm.core.annotate.RecomputeFieldValue;
 import com.oracle.svm.core.annotate.TargetClass;
+import com.oracle.svm.core.jfr.sampler.JfrRecurringCallbackExecutionSampler;
+import com.oracle.svm.core.thread.RecurringCallbackSupport;
 import com.oracle.svm.core.thread.Safepoint;
 import com.oracle.svm.guest.staging.c.CGlobalData;
 import com.oracle.svm.guest.staging.core.memory.UntrackedNullableNativeMemory;
@@ -97,6 +99,11 @@ public class RecorderTableNativeTest {
 
     /** Whether this test set the safepoint limit, which it then takes back. */
     private boolean setSafepointLimit;
+    /** Like {@link #TEST_KEYS}, for the tests of the event totals. */
+    private static final int NO_TOTAL_TEST_KEYS = 1_700_000_000;
+    private static final int TOTAL_TEST_KEYS = 1_800_000_000;
+    /** Events that the thread of the event-total tests counts after it started, with no table of its own. */
+    private static final int TOTAL_TEST_THREAD_EVENTS = 1_000;
 
     @Before
     public void requireNativeImageRuntimeAndSetSafepointLimit() {
@@ -440,6 +447,34 @@ public class RecorderTableNativeTest {
         return free;
     }
 
+    /**
+     * A table that has grown but holds less than half of what it can hold at its caps goes back to
+     * the free list when its thread exits, like a table that did not grow.
+     */
+    @Test
+    public void stackSampleTableThatGrewIsReused() throws InterruptedException {
+        Assume.assumeTrue("threads have stack-sample tables only in a sampling --pgo-instrument image", StackSampleRecorder.currentTableForTesting().isNonNull());
+        long[] grown = new long[2];
+        Thread grower = new Thread(() -> {
+            Pointer table = StackSampleRecorder.currentTableForTesting();
+            int stacks = StackSampleTables.INITIAL_ARENA_LONGS / StackSampleTables.MAX_FRAMES + 10;
+            for (int stack = 0; stack < stacks; stack++) {
+                writeScratchStack(table, 1L + (long) stack * StackSampleTables.MAX_FRAMES, false);
+                StackSampleCallback.record(table);
+            }
+            grown[0] = table.rawValue();
+            grown[1] = table.readLong(StackSampleTables.ARENA_CAPACITY_OFFSET);
+        });
+        grower.start();
+        joinOrFail(grower);
+        Assert.assertTrue("the arena did not grow: " + grown[1], grown[1] > StackSampleTables.INITIAL_ARENA_LONGS);
+        long deadline = System.nanoTime() + JOIN_LIMIT_MILLIS * 1_000_000L;
+        while (!freeStackSampleTables().contains(grown[0])) {
+            Assert.assertTrue("the table that grew is not in the free list " + JOIN_LIMIT_MILLIS + " ms after its thread ended", System.nanoTime() < deadline);
+            Thread.sleep(1);
+        }
+    }
+
     /** A table as the sampler allocates one for a thread. */
     private static Pointer newStackSampleTable() {
         Pointer table = StackSampleTables.allocateTable();
@@ -496,6 +531,41 @@ public class RecorderTableNativeTest {
             Assert.assertEquals(1, table.readLong(StackSampleTables.DROPPED_OFFSET));
             Assert.assertEquals(1, table.readLong(StackSampleTables.TRUNCATED_OFFSET));
             Assert.assertEquals(2, stackSampleCounts(table)[0]);
+        } finally {
+            freeStackSampleTable(table);
+        }
+    }
+
+    /**
+     * The buckets of a table double when a new stack would fill them past half, and every stack
+     * keeps its count through the moves; at {@link StackSampleTables#MAX_BUCKETS} buckets, a new
+     * stack that would fill them past half is dropped, while a stack that the table holds is still
+     * counted.
+     */
+    @Test
+    public void stackSampleTableDoublesItsBucketsUpToTheCap() {
+        Pointer table = newStackSampleTable();
+        try {
+            int stacks = StackSampleTables.MAX_BUCKETS / 2;
+            for (int stack = 0; stack < stacks; stack++) {
+                writeScratchAddress(table, 1L + stack);
+                StackSampleCallback.record(table);
+                if (stack == StackSampleTables.INITIAL_BUCKETS / 2) {
+                    Assert.assertEquals("buckets once a stack filled them past half", 2L * StackSampleTables.INITIAL_BUCKETS, stackSampleBuckets(table));
+                }
+            }
+            Assert.assertEquals(StackSampleTables.MAX_BUCKETS, stackSampleBuckets(table));
+            for (int stack = 0; stack <= stacks; stack++) {
+                writeScratchAddress(table, 1L + stack);
+                StackSampleCallback.record(table);
+            }
+            /* The last stack is new: it is dropped. Every other one was counted twice. */
+            Assert.assertEquals(stacks, table.readLong(StackSampleTables.DISTINCT_OFFSET));
+            Assert.assertEquals(1, table.readLong(StackSampleTables.DROPPED_OFFSET));
+            Assert.assertEquals(2L * stacks + 1, table.readLong(StackSampleTables.SAMPLES_OFFSET));
+            long[] counts = stackSampleCounts(table);
+            Assert.assertEquals(2, counts[0]);
+            Assert.assertEquals(2L * stacks, counts[1]);
         } finally {
             freeStackSampleTable(table);
         }
@@ -742,12 +812,166 @@ public class RecorderTableNativeTest {
         }
     }
 
+    /** Writes a stack of the one frame {@code address} to the scratch area. */
+    private static void writeScratchAddress(Pointer table, long address) {
+        table.writeLong(StackSampleTables.SCRATCH_LENGTH, 1);
+        table.writeLong(StackSampleTables.SCRATCH_TRUNCATED, 0);
+        table.writeLong(StackSampleTables.SCRATCH_OFFSET, address);
+    }
+
     /** Writes a full-depth stack of consecutive addresses starting at {@code firstAddress} to the scratch area. */
     private static void writeScratchStack(Pointer table, long firstAddress, boolean truncated) {
         table.writeLong(StackSampleTables.SCRATCH_LENGTH, StackSampleTables.MAX_FRAMES);
         table.writeLong(StackSampleTables.SCRATCH_TRUNCATED, truncated ? 1 : 0);
         for (int frame = 0; frame < StackSampleTables.MAX_FRAMES; frame++) {
             table.writeLong(StackSampleTables.SCRATCH_OFFSET + frame * Long.BYTES, firstAddress + frame);
+        }
+    }
+
+    /**
+     * Counting an event writes only its bucket: a thread's own table keeps no event total, so the
+     * header word that holds the total of a shared table stays 0, through growth too.
+     */
+    @Test
+    public void countingAnEventKeepsNoTotalInTheThreadsTable() {
+        final int keys = GROWTH_KEYS_PER_INITIAL_BUCKET * CallCountTables.INITIAL_BUCKETS;
+        Pointer callCounts = CallCountTables.allocateTable(CallCountTables.INITIAL_BUCKETS);
+        Pointer types = TypeProfileTables.allocateTable(TypeProfileTables.INITIAL_BUCKETS);
+        Assert.assertTrue("could not allocate table test memory", callCounts.isNonNull() && types.isNonNull());
+        Pointer previousCallCounts = CallCountProfileRecorder.currentTableForTesting();
+        Pointer previousTypes = TypeProfileRecorder.currentTableForTesting();
+        CallCountProfileRecorder.setTableForTesting(callCounts);
+        TypeProfileRecorder.setTableForTesting(types);
+        try {
+            for (int index = NO_TOTAL_TEST_KEYS; index < NO_TOTAL_TEST_KEYS + keys; index++) {
+                incrementCallCount(CallCountProfileRecorder.isEnabled(), index);
+                incrementCallCount(CallCountProfileRecorder.isEnabled(), index);
+                recordType(TypeProfileRecorder.isEnabled(), index);
+                recordType(TypeProfileRecorder.isEnabled(), index);
+            }
+            Assert.assertEquals("call-count table total", 0, CallCountProfileRecorder.currentTableForTesting().readLong(CallCountTables.TOTAL_OFFSET));
+            Assert.assertEquals("type table total", 0, TypeProfileRecorder.currentTableForTesting().readLong(TypeProfileTables.TOTAL_OFFSET));
+        } finally {
+            Pointer currentCallCounts = CallCountProfileRecorder.currentTableForTesting();
+            Pointer currentTypes = TypeProfileRecorder.currentTableForTesting();
+            CallCountProfileRecorder.setTableForTesting(previousCallCounts);
+            TypeProfileRecorder.setTableForTesting(previousTypes);
+            CallCountTables.mergeIntoShared(currentCallCounts, true);
+            TypeProfileTables.mergeIntoShared(currentTypes, true);
+            freeUnlessSame(currentCallCounts, previousCallCounts);
+            freeUnlessSame(currentTypes, previousTypes);
+        }
+    }
+
+    /**
+     * The events that the statistics of a snapshot report are the sum of its counts, although a
+     * thread's table keeps no total: the merge into the shared table sums them. The test counts
+     * events into tables of its own that grow, merges them, and, in an instrumented image, starts a
+     * thread that counts with the table it gets at its first event and folds it in when it exits.
+     */
+    @Test
+    public void snapshotEventsAreTheSumOfTheCounts() throws InterruptedException {
+        final int keys = GROWTH_KEYS_PER_INITIAL_BUCKET * CallCountTables.INITIAL_BUCKETS;
+        int threadKey = TOTAL_TEST_KEYS + keys;
+        Pointer callCounts = CallCountTables.allocateTable(CallCountTables.INITIAL_BUCKETS);
+        Pointer types = TypeProfileTables.allocateTable(TypeProfileTables.INITIAL_BUCKETS);
+        Assert.assertTrue("could not allocate table test memory", callCounts.isNonNull() && types.isNonNull());
+        Pointer previousCallCounts = CallCountProfileRecorder.currentTableForTesting();
+        Pointer previousTypes = TypeProfileRecorder.currentTableForTesting();
+        CallCountProfileRecorder.setTableForTesting(callCounts);
+        TypeProfileRecorder.setTableForTesting(types);
+        long expected = 0;
+        try {
+            for (int index = TOTAL_TEST_KEYS; index < TOTAL_TEST_KEYS + keys; index++) {
+                int repeat = 1 + index % 3;
+                for (int i = 0; i < repeat; i++) {
+                    incrementCallCount(CallCountProfileRecorder.isEnabled(), index);
+                    recordType(TypeProfileRecorder.isEnabled(), index);
+                }
+                expected += repeat;
+            }
+        } finally {
+            Pointer currentCallCounts = CallCountProfileRecorder.currentTableForTesting();
+            Pointer currentTypes = TypeProfileRecorder.currentTableForTesting();
+            CallCountProfileRecorder.setTableForTesting(previousCallCounts);
+            TypeProfileRecorder.setTableForTesting(previousTypes);
+            CallCountTables.mergeIntoShared(currentCallCounts, false);
+            TypeProfileTables.mergeIntoShared(currentTypes, false);
+            freeUnlessSame(currentCallCounts, previousCallCounts);
+            freeUnlessSame(currentTypes, previousTypes);
+        }
+        boolean threadCounts = CallCountProfileRecorder.isEnabled() && TypeProfileRecorder.isEnabled();
+        if (threadCounts) {
+            Thread thread = new Thread(() -> {
+                for (int i = 0; i < TOTAL_TEST_THREAD_EVENTS; i++) {
+                    incrementCallCount(CallCountProfileRecorder.isEnabled(), threadKey);
+                    recordType(TypeProfileRecorder.isEnabled(), threadKey);
+                }
+            });
+            thread.start();
+            thread.join();
+        }
+        CallCountTables.takeSnapshot();
+        TypeProfileTables.takeSnapshot();
+        long callCountSum = 0;
+        Pointer snapshot = CallCountTables.SNAPSHOT.get().readWord(0);
+        long callCountBuckets = snapshot.isNull() ? 0 : snapshot.readLong(CallCountTables.MASK_OFFSET) + 1;
+        for (int index = 0; index < callCountBuckets; index++) {
+            int bucket = CallCountTables.HEADER_BYTES + index * CallCountTables.BUCKET_BYTES;
+            if (snapshot.readLong(bucket + CallCountTables.BUCKET_KEY) != 0) {
+                callCountSum += snapshot.readLong(bucket + CallCountTables.BUCKET_COUNT);
+            }
+        }
+        long typeSum = 0;
+        for (int bucket = 0; bucket < TypeProfileTables.snapshotBuckets(); bucket++) {
+            if (TypeProfileTables.snapshotKey(bucket) != 0) {
+                typeSum += TypeProfileTables.snapshotCount(bucket);
+            }
+        }
+        Assert.assertEquals("call-count events", callCountSum, CallCountProfileRecorder.statistics().events());
+        Assert.assertEquals("type events", typeSum, TypeProfileRecorder.statistics().events());
+        long testCallCounts = 0;
+        for (int index = TOTAL_TEST_KEYS; index < TOTAL_TEST_KEYS + keys; index++) {
+            testCallCounts += CallCountProfileRecorder.getCount(index);
+        }
+        Assert.assertEquals("call counts of the test's keys", expected, testCallCounts);
+        Assert.assertEquals("types of the test's keys", expected, typeSnapshotCount(TOTAL_TEST_KEYS, TOTAL_TEST_KEYS + keys));
+        if (threadCounts) {
+            Assert.assertEquals("call counts of the thread", TOTAL_TEST_THREAD_EVENTS, CallCountProfileRecorder.getCount(threadKey));
+            Assert.assertEquals("types of the thread", TOTAL_TEST_THREAD_EVENTS, typeSnapshotCount(threadKey, threadKey + 1));
+        }
+    }
+
+    /**
+     * The sampler makes an image support recurring callbacks, which make every safepoint poll
+     * update a counter, only if the image samples stacks: the threads of such an image, and only
+     * those, have a stack-sample table. The JFR execution sampler, which the test image may hold,
+     * also needs recurring callbacks; the gate's recurring-callback check builds images without it.
+     */
+    @Test
+    public void recurringCallbacksAreSupportedWhereStacksAreSampled() {
+        boolean samplesStacks = StackSampleRecorder.currentTableForTesting().isNonNull();
+        Assert.assertEquals("the image " + (samplesStacks ? "samples" : "does not sample") + " stacks", samplesStacks, StackSampleRecorder.isPresent());
+        if (samplesStacks) {
+            Assert.assertTrue("an image that samples stacks supports recurring callbacks", RecurringCallbackSupport.isEnabled());
+        } else if (!JfrRecurringCallbackExecutionSampler.isPresent()) {
+            Assert.assertFalse("an image that does not sample stacks supports recurring callbacks", RecurringCallbackSupport.isEnabled());
+        }
+    }
+
+    private static void incrementCallCount(boolean routedThroughRuntime, int counterIndex) {
+        if (routedThroughRuntime) {
+            CallCountProfileRecorder.increment(counterIndex);
+        } else {
+            CallCountTables.incrementSlowPath(counterIndex + 1L);
+        }
+    }
+
+    private static void recordType(boolean routedThroughRuntime, int siteIndex) {
+        if (routedThroughRuntime) {
+            TypeProfileTables.recordTypeRuntime(siteIndex, 1);
+        } else {
+            TypeProfileTables.recordSlowPath(typeTableKey(siteIndex));
         }
     }
 
@@ -775,8 +999,12 @@ public class RecorderTableNativeTest {
         static int BUCKET_KEY;
         @Alias //
         static int BUCKET_COUNT;
+        @Alias //
+        static int TOTAL_OFFSET;
         @Alias @RecomputeFieldValue(kind = RecomputeFieldValue.Kind.None, isFinal = true) //
         static FastThreadLocalInt NO_TABLE;
+        @Alias @RecomputeFieldValue(kind = RecomputeFieldValue.Kind.None, isFinal = true) //
+        static CGlobalData<Pointer> SNAPSHOT;
         // Checkstyle: resume
 
         @Alias
@@ -812,6 +1040,8 @@ public class RecorderTableNativeTest {
         static int BUCKET_KEY;
         @Alias //
         static int BUCKET_COUNT;
+        @Alias //
+        static int TOTAL_OFFSET;
         @Alias @RecomputeFieldValue(kind = RecomputeFieldValue.Kind.None, isFinal = true) //
         static FastThreadLocalInt NO_TABLE;
         // Checkstyle: resume
@@ -856,6 +1086,8 @@ public class RecorderTableNativeTest {
         @Alias //
         static int TRUNCATED_OFFSET;
         @Alias //
+        static int DISTINCT_OFFSET;
+        @Alias //
         static int BUCKETS_OFFSET;
         @Alias //
         static int BUCKET_MASK_OFFSET;
@@ -864,9 +1096,15 @@ public class RecorderTableNativeTest {
         @Alias //
         static int ARENA_CAPACITY_OFFSET;
         @Alias //
+        static int INITIAL_BUCKETS;
+        @Alias //
+        static int MAX_BUCKETS;
+        @Alias //
         static int BUCKET_BYTES;
         @Alias //
         static int BUCKET_COUNT;
+        @Alias //
+        static int INITIAL_ARENA_LONGS;
         @Alias //
         static int MAX_ARENA_LONGS;
         @Alias //

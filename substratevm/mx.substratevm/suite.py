@@ -1203,11 +1203,17 @@ suite = {
                 "SVM_CONFIGURE",
                 "compiler:GRAAL_TEST",
             ],
+            "requires": [
+                "jdk.unsupported",
+            ],
             "requiresConcealed" : {
                 "java.base" : [
                     "jdk.internal.module",
                 ],
                 "jdk.internal.vm.ci": [
+                    "jdk.vm.ci.aarch64",
+                    "jdk.vm.ci.amd64",
+                    "jdk.vm.ci.code",
                     "jdk.vm.ci.meta",
                     "jdk.vm.ci.meta.annotation",
                 ]
