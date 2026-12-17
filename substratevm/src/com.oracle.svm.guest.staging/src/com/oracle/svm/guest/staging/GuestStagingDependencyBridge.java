@@ -384,6 +384,21 @@ public interface GuestStagingDependencyBridge {
     void resumeCallbackTimer();
 
     /**
+     * Delegates to {@code com.oracle.svm.core.thread.RecurringCallbackSupport.suspendRegularCallbackTimer(reason)}.
+     * <p>
+     * Remove this method when recurring-callback timer control becomes directly available to guest/staging.
+     */
+    @Uninterruptible(reason = CALLED_FROM_UNINTERRUPTIBLE_CODE, mayBeInlined = true)
+    void suspendRegularCallbackTimer(String reason);
+
+    /**
+     * Delegates to {@code com.oracle.svm.core.thread.RecurringCallbackSupport.resumeRegularCallbackTimer()}.
+     * <p>
+     * Remove this method when recurring-callback timer control becomes directly available to guest/staging.
+     */
+    void resumeRegularCallbackTimer();
+
+    /**
      * Returns checked constant-pool access for a run-time-loaded class, or {@code null} when runtime
      * class loading is disabled or {@code clazz} is not runtime-loaded.
      * <p>
@@ -430,6 +445,16 @@ public interface GuestStagingDependencyBridge {
     /// The mode is represented as a string here because guest/staging must not depend on the
     /// runtime class-loading implementation.
     void setVerifyMode(String mode);
+
+    /**
+     * Prevents safepoints and disables stack-overflow checks before an unrecoverable low-level
+     * runtime failure is reported.
+     * <p>
+     * Remove this method when VM thread safepoint state and stack-overflow fatal-error handling
+     * move to guest/staging as part of GR-73521.
+     */
+    @Uninterruptible(reason = "Prepares low-level fatal error handling.")
+    void prepareForFatalError();
 
     /**
      * This method is called at the end of runtime options parsing.

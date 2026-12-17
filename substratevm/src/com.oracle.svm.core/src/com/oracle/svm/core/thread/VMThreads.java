@@ -32,6 +32,7 @@ import org.graalvm.nativeimage.Isolate;
 import org.graalvm.nativeimage.IsolateThread;
 import org.graalvm.nativeimage.Platform;
 import org.graalvm.nativeimage.c.function.CFunction;
+import org.graalvm.nativeimage.c.function.CLibrary;
 import org.graalvm.nativeimage.c.type.CCharPointer;
 import org.graalvm.word.ComparableWord;
 import org.graalvm.word.Pointer;
@@ -45,13 +46,14 @@ import com.oracle.svm.core.feature.InternalFeature;
 import com.oracle.svm.core.graal.isolated.IsolatedCompileClient;
 import com.oracle.svm.core.graal.isolated.IsolatedCompileContext;
 import com.oracle.svm.guest.staging.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.headers.LibC;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.guest.staging.core.graal.KnownIntrinsics;
 import com.oracle.svm.guest.staging.core.graal.MemoryBarriers;
 import com.oracle.svm.guest.staging.core.graal.MemoryBarriers.BarrierKind;
 import com.oracle.svm.guest.staging.core.jdk.UninterruptibleUtils.AtomicWord;
-import com.oracle.svm.core.locks.VMLockSupport;
-import com.oracle.svm.core.locks.VMMutex;
+import com.oracle.svm.guest.staging.core.locks.VMLockSupport;
+import com.oracle.svm.guest.staging.core.locks.VMMutex;
 import com.oracle.svm.guest.staging.log.Log;
 import com.oracle.svm.guest.staging.core.memory.UntrackedNullableNativeMemory;
 import com.oracle.svm.guest.staging.core.stack.StackOverflowCheck;
@@ -269,8 +271,15 @@ public abstract class VMThreads {
     /**
      * Report a fatal error to the user and exit. This method must not return.
      */
-    @Uninterruptible(reason = "Unknown thread state.")
-    public abstract void failFatally(int code, CCharPointer message);
+    @Uninterruptible(reason = "Thread state not set up.")
+    public void failFatally(int code, CCharPointer message) {
+        printFatalError(message, code);
+        LibC.exit(code);
+    }
+
+    @CLibrary(value = "libchelper", requireStatic = true, dependsOn = "java")
+    @CFunction(transition = CFunction.Transition.NO_TRANSITION)
+    private static native void printFatalError(CCharPointer message, int code);
 
     /**
      * Usually called for starting an iteration over all currently attached {@link IsolateThread}s.
@@ -379,6 +388,16 @@ public abstract class VMThreads {
          * the VM can start a safepoint at any time.
          */
         IsolateThreadCache.set(currentThread);
+        /*
+         * Listeners that set up per-thread state for instrumented code, such as the PGO counter
+         * tables, must run before the thread executes any Java code, because instrumented code uses
+         * that state without checking whether it exists. This runs once the thread is registered,
+         * before it has run any Java code; only the handshake of a thread that this isolate started
+         * follows. Java code runs as soon as this method returns (the caller then creates or sets up
+         * the Thread object, which can run class initializers), and every later listener callback
+         * comes after it.
+         */
+        ThreadListenerSupport.get().afterThreadAttach(currentThread);
 
         if (startedByCurrentIsolate) {
             ThreadLocalHandshake.blockForHandshake();
@@ -397,6 +416,8 @@ public abstract class VMThreads {
     @Uninterruptible(reason = "IsolateThread will be freed.")
     public void detachCurrentThread() {
         threadExit();
+        /* Also for a thread without a Thread object, for which threadExit() notifies no listener. */
+        ThreadListenerSupport.get().beforeThreadDetach(CurrentIsolate.getCurrentThread());
         IsolateThreadCache.clear();
         detachThread(CurrentIsolate.getCurrentThread());
         KnownIntrinsics.writeCurrentVMThread(Word.nullPointer());
@@ -594,8 +615,12 @@ public abstract class VMThreads {
                     /*
                      * Unlike detachCurrentThread(), this does not call VMThreads.threadExit(). We
                      * assume that this is tolerable considering the immediately following
-                     * tear-down.
+                     * tear-down. The listeners that fold and free per-thread state, such as the PGO
+                     * counter tables, are notified though, as in detachCurrentThread(): the
+                     * tear-down hooks that follow, such as the profile dump, read that state from
+                     * the shared totals, and it is freed with the thread only here.
                      */
+                    ThreadListenerSupport.get().beforeThreadDetach(thread);
                     VMThreads.singleton().detachThread(thread);
                 }
                 thread = next;
